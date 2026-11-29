@@ -18,6 +18,7 @@ pub enum ParseError {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParseWarning {
     pub fragment_index: usize,
     pub offset: usize,

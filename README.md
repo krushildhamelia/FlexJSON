@@ -1,35 +1,48 @@
-# FlexJSON Parser v2.0.0
+# FlexJSON Parser v2.1.0
 
-FlexJSON is a fault-tolerant, multi-extraction JSON parser capable of ingesting arbitrary text and producing one or more standard-compliant JSON structures. It handles non-standard syntax (alternate separators, mixed quoting, unquoted keys/values) and is designed for high-performance rendering via a virtualized tree viewer.
+FlexJSON is a fault-tolerant, multi-extraction parser capable of ingesting **JSON-ish text**, **XML documents**, and **FIX protocol messages** and converting them into standard-compliant JSON for high-performance rendering in a virtualized tree viewer.
 
 ## 🚀 Features
 
-- **Fault-Tolerant Parsing**: Handles missing commas, unquoted keys, and mixed separators (`:`, `=`, `=>`).
+- **Fault-Tolerant JSON Parsing**: Handles missing commas, unquoted keys, and mixed separators (`:`, `=`, `=>`, `->`).
 - **Unquoted String Boundary Heuristic**: Intelligently parses unquoted values containing commas and quotes by looking ahead for the next key-value pair.
-- **Multi-Fragment Extraction**: Scans arbitrary text (prose, logs, etc.) and extracts all valid JSON-like structures.
+- **XML-to-JSON Conversion**: Parses standalone or log-embedded XML (declarations, comments, CDATA, entities, self-closing tags, attributes as `@attr`, text as `#text`, and repeated sibling elements as JSON arrays) and renders it as JSON.
+- **FIX Protocol Parsing**:
+  - Supports `|` and SOH (`\u0001` / `\x01`, including escaped `\u0001`, `\x01`, `^A`) field delimiters.
+  - Maps numeric tags and enum codes to human-readable names from versioned FIX dictionaries (`FIX.4.0`–`FIX.4.4`, `FIX.5.0`–`FIX.5.0SP2`, and `FIXT.1.1` / `FIX.T.1.1` with `ApplVerID` tag `1128` resolution).
+  - Converts FIX repeating groups (including nested repeating groups and component expansions) into nested JSON arrays of objects.
+  - Toggleable display options: include tag numbers, append enum descriptions, or split into `header` / `body` / `trailer` sections.
+- **FIX Dictionary Manager**:
+  - **Fetch Default XML Dictionaries**: Download official QuickFIX XML specs (`FIX40.xml`–`FIX50SP2.xml`, `FIXT11.xml`) and persist them locally in IndexedDB.
+  - **Upload Modified Dictionaries**: Load custom or modified QuickFIX `.xml` dictionary files with optional version overrides.
+  - **Custom Fields & Repeating Groups**: Define custom proprietary tags, types, enum mappings, and `NUMINGROUP` member tags—including 1-click creation from detected unknown FIX tags.
+  - **Save & Export**: Save updated dictionaries locally or download merged QuickFIX `.xml` files.
+  - **Field & Message Inspector**: Search and inspect loaded tags, enums, types, and message definitions.
+- **Multi-Fragment Extraction**: Scans arbitrary text (prose, logs, etc.) and extracts all valid JSON, XML, or FIX fragments.
 - **High-Performance UI**: Renders 100,000+ nodes smoothly using `@tanstack/react-virtual`.
-- **Material Design 3**: Modern, accessible UI built with Tailwind CSS and Radix UI.
 - **Cross-Platform**: Available as a Web App (WASM-powered) and a Native Desktop App (Tauri v2).
 
 ## 🛠️ Tech Stack
 
-- **Core**: Rust (`flexjson-core`) with `logos` for lexing.
-- **Frontend**: React 18, TypeScript, Vite.
+- **Core**: Rust (`flexjson-core`) with `logos` for lexing, plus pure-Rust XML & FIX parsers.
+- **Frontend**: React 19, TypeScript, Vite.
 - **Bindings**: WebAssembly via `wasm-pack` and `serde-wasm-bindgen`.
 - **Desktop**: Tauri v2.
 - **Styling**: Tailwind CSS + Radix UI Primitives.
-- **State Management**: Zustand.
+- **State & Storage**: Zustand + IndexedDB (`flexjson_fix_db`).
 
 ## 📂 Project Structure
 
 ```text
 flexjson/
 ├── crates/
-│   └── flexjson-core/      # Pure Rust library (Lexer, Parser, Normalizer)
+│   └── flexjson-core/      # Pure Rust library (JSON, XML, FIX parsers & QuickFIX dictionaries)
 ├── packages/
-│   ├── core-wasm/          # WASM bindings for the web
-│   ├── web/                # React/Vite frontend
+│   ├── core-wasm/          # WASM bindings for the web & desktop frontend
+│   ├── web/                # React/Vite frontend & FIX Dictionary Manager
 │   └── desktop/            # Tauri v2 desktop shell
+├── scripts/
+│   └── run-tauri.mjs       # Auto-loads MSVC vcvars64.bat on Windows for Tauri builds
 ├── Cargo.toml              # Rust Workspace
 ├── pnpm-workspace.yaml     # JS Monorepo configuration
 └── package.json            # Root scripts
@@ -39,10 +52,27 @@ flexjson/
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) (latest stable)
+#### Core & Web App
+- [Rust](https://rustup.rs/) (latest stable, with the `wasm32-unknown-unknown` target):
+  ```bash
+  rustup target add wasm32-unknown-unknown
+  ```
 - [Node.js](https://nodejs.org/) (v18+)
 - [pnpm](https://pnpm.io/) (v8+)
 - [wasm-pack](https://rustwasm.github.io/wasm-pack/installer/)
+
+#### Desktop App (Tauri v2)
+- **Windows**:
+  - **Visual Studio Build Tools** (2019 / 2022 / 2026) with the **Desktop development with C++** workload:
+    - **MSVC C++ x64/x86 build tools** (`cl.exe`, `link.exe`)
+    - **Windows 10/11 SDK** (provides `kernel32.lib`, `advapi32.lib`, `bcrypt.lib`, etc.)
+  - **Microsoft Edge WebView2 Runtime** (pre-installed on Windows 11; [download](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) if on Windows 10)
+  - *Note*: `pnpm desktop:dev` and `pnpm desktop:build` run via [scripts/run-tauri.mjs](scripts/run-tauri.mjs), which automatically locates `vcvars64.bat` and loads the MSVC + Windows SDK environment so you don't need to open a Visual Studio Developer Prompt manually.
+  - *Installers*: Tauri automatically downloads WiX / NSIS tools on first `pnpm desktop:build` to produce `.msi` and `-setup.exe` installers.
+- **macOS**:
+  - Xcode Command Line Tools (`xcode-select --install`)
+- **Linux (Debian/Ubuntu)**:
+  - `build-essential`, `libwebkit2gtk-4.1-dev`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev` (see [Tauri v2 Prerequisites](https://v2.tauri.app/start/prerequisites/))
 
 ### Installation
 
@@ -88,26 +118,19 @@ pnpm desktop:build
 | **macOS** | `.dmg` (Disk Image), `.app` bundle |
 | **Linux** | `.deb`, `.AppImage`, `.rpm` |
 
-### CI/CD (GitHub Actions)
-
-The project is configured with a GitHub Actions workflow (`.github/workflows/release.yml`) that automatically builds and attaches assets to GitHub Releases for all three platforms whenever a new tag is pushed.
-
----
-
 ## ⌨️ Key Bindings (Tree Viewer)
 
 | Action | Binding |
 |---|---|
 | **Toggle Node** | `Space` or `Enter` |
 | **Recursive Expand/Collapse** | `Alt + Click` |
-| **Search** | `Ctrl + F` (UI Search Bar) |
+| **Parse Input** | `Ctrl + Enter` |
 
 ## 🧪 Testing
 
 Run core parser tests:
 ```bash
-cd crates/flexjson-core
-cargo test
+cargo test -p flexjson-core
 ```
 
 ## 📜 License

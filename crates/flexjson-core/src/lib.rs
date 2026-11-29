@@ -1,13 +1,18 @@
 pub mod error;
 pub mod extractor;
+pub mod fix;
+pub mod fix_builtin;
+pub mod fix_dict;
 pub mod lexer;
 pub mod normalizer;
 pub mod parser;
 pub mod types;
+pub mod xml;
 
 use error::{ParseError, ParseWarning};
+use fix_dict::FixDictionaryRegistry;
 use serde::Serialize;
-use types::{Fragment, ParseNode};
+use types::{Fragment, FragmentMeta, InputFormat, ParseNode, ParseOptions};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,16 +29,155 @@ pub struct NormalizedFragment {
     pub source: Fragment,
     pub tree: ParseNode,
     pub json: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<FragmentMeta>,
 }
 
 pub fn parse(input: &str) -> ParseResult {
+    let registry = FixDictionaryRegistry::with_builtins();
+    let options = ParseOptions::default();
+    parse_with_options(input, &options, &registry)
+}
+
+pub fn parse_with_options(
+    input: &str,
+    options: &ParseOptions,
+    registry: &FixDictionaryRegistry,
+) -> ParseResult {
     let mut clean_input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     clean_input = clean_input.trim_end_matches('\0');
 
+    if clean_input.trim().is_empty() {
+        return ParseResult {
+            fragments: vec![],
+            warnings: vec![],
+            errors: vec![],
+        };
+    }
+
+    match options.format {
+        InputFormat::Xml => parse_as_xml(clean_input),
+        InputFormat::Fix => parse_as_fix(clean_input, options, registry, true),
+        InputFormat::Json => parse_as_json(clean_input),
+        InputFormat::Auto => {
+            if xml::looks_like_xml_input(clean_input) {
+                let res = parse_as_xml(clean_input);
+                if !res.fragments.is_empty() {
+                    return res;
+                }
+            }
+            if fix::looks_like_fix_input(clean_input) {
+                let res = parse_as_fix(clean_input, options, registry, false);
+                if !res.fragments.is_empty() {
+                    return res;
+                }
+            }
+            let extracted = extractor::extract(clean_input);
+            let only_scalar = extracted.len() == 1 && extracted[0].fragment_type == "scalar";
+            if only_scalar && xml::contains_xml_fragment(clean_input) {
+                let res = parse_as_xml(clean_input);
+                if !res.fragments.is_empty() {
+                    return res;
+                }
+            }
+            parse_extracted_json(extracted)
+        }
+    }
+}
+
+fn parse_as_xml(clean_input: &str) -> ParseResult {
+    let (xml_outputs, warnings) = xml::extract_and_parse_xml(clean_input);
+    if xml_outputs.is_empty() {
+        return ParseResult {
+            fragments: vec![],
+            warnings,
+            errors: vec![ParseError::UnexpectedToken(
+                "No valid XML elements found".to_string(),
+            )],
+        };
+    }
+
+    let fragments = xml_outputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, out)| {
+            let root_name = out.element.name.clone();
+            let tree = out.element.to_parse_node();
+            let json = normalizer::normalize(&tree);
+            NormalizedFragment {
+                index: i,
+                source: out.fragment,
+                tree,
+                json,
+                meta: Some(FragmentMeta {
+                    format: "xml".to_string(),
+                    root_name: Some(root_name),
+                    fix_version: None,
+                    fix_app_version: None,
+                    fix_msg_type: None,
+                    fix_msg_name: None,
+                    unknown_fix_tags: vec![],
+                }),
+            }
+        })
+        .collect();
+
+    ParseResult {
+        fragments,
+        warnings,
+        errors: vec![],
+    }
+}
+
+fn parse_as_fix(
+    clean_input: &str,
+    options: &ParseOptions,
+    registry: &FixDictionaryRegistry,
+    allow_partial: bool,
+) -> ParseResult {
+    let (fix_outputs, warnings) =
+        fix::extract_and_parse_fix(clean_input, registry, &options.fix_options, allow_partial);
+
+    if fix_outputs.is_empty() {
+        return ParseResult {
+            fragments: vec![],
+            warnings,
+            errors: vec![ParseError::UnexpectedToken(
+                "No valid FIX messages found".to_string(),
+            )],
+        };
+    }
+
+    let fragments = fix_outputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, out)| {
+            let json = normalizer::normalize(&out.tree);
+            NormalizedFragment {
+                index: i,
+                source: out.fragment,
+                tree: out.tree,
+                json,
+                meta: Some(out.meta),
+            }
+        })
+        .collect();
+
+    ParseResult {
+        fragments,
+        warnings,
+        errors: vec![],
+    }
+}
+
+fn parse_as_json(clean_input: &str) -> ParseResult {
+    let extracted = extractor::extract(clean_input);
+    parse_extracted_json(extracted)
+}
+
+fn parse_extracted_json(extracted: Vec<Fragment>) -> ParseResult {
     let mut fragments = Vec::new();
     let mut errors = Vec::new();
-
-    let extracted = extractor::extract(clean_input);
 
     for (i, ext) in extracted.into_iter().enumerate() {
         let mut parser = parser::Parser::new(&ext.raw);
@@ -45,6 +189,15 @@ pub fn parse(input: &str) -> ParseResult {
                     source: ext,
                     tree,
                     json,
+                    meta: Some(FragmentMeta {
+                        format: "json".to_string(),
+                        root_name: None,
+                        fix_version: None,
+                        fix_app_version: None,
+                        fix_msg_type: None,
+                        fix_msg_name: None,
+                        unknown_fix_tags: vec![],
+                    }),
                 });
             }
             Err(e) => {
@@ -235,5 +388,155 @@ mod tests {
             parse(stress).fragments[0].json,
             r#"{"server":"localhost","ports":[80,443,8080],"meta":{"name":"FlexJSON","created":"2024-01-01T00:00:00Z"},"flags":true,"false":null,"status":200}"#
         );
+    }
+
+    #[test]
+    fn test_xml_to_json_conversion() {
+        let xml_input = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <!-- Order sample -->
+        <Order id="ORD-1" side="BUY">
+          <Symbol>AAPL &amp; Co</Symbol>
+          <Price currency="USD">150.25</Price>
+          <Notes><![CDATA[Line\nKeep <raw>]]></Notes>
+          <Empty />
+          <Leg>L1</Leg>
+          <Leg>L2</Leg>
+        </Order>"#;
+
+        let res = parse(xml_input);
+        assert_eq!(res.errors.len(), 0);
+        assert_eq!(res.fragments.len(), 1);
+        assert_eq!(res.fragments[0].meta.as_ref().unwrap().format, "xml");
+        let parsed: serde_json::Value = serde_json::from_str(&res.fragments[0].json).unwrap();
+        assert_eq!(parsed["Order"]["@id"], "ORD-1");
+        assert_eq!(parsed["Order"]["@side"], "BUY");
+        assert_eq!(parsed["Order"]["Symbol"], "AAPL & Co");
+        assert_eq!(parsed["Order"]["Price"]["@currency"], "USD");
+        assert_eq!(parsed["Order"]["Price"]["#text"], "150.25");
+        assert_eq!(parsed["Order"]["Notes"], "Line\\nKeep <raw>");
+        assert_eq!(parsed["Order"]["Empty"], serde_json::Value::Null);
+        assert_eq!(parsed["Order"]["Leg"], serde_json::json!(["L1", "L2"]));
+    }
+
+    #[test]
+    fn test_xml_embedded_in_log() {
+        let log = "2026-11-29 INFO XML payload: <Ping id=\"7\"><Status>OK</Status></Ping>";
+        let res = parse(log);
+        assert_eq!(res.errors.len(), 0);
+        assert_eq!(res.fragments.len(), 1);
+        assert_eq!(res.fragments[0].json, r#"{"Ping":{"@id":"7","Status":"OK"}}"#);
+    }
+
+    #[test]
+    fn test_fix_44_pipe_with_nested_repeating_groups() {
+        let msg = "8=FIX.4.4|9=220|35=D|49=BUYER|56=SELLER|34=12|52=20261129-12:00:00|11=CL123|453=2|448=FIRM_A|447=D|452=1|802=1|523=TRADER1|803=2|448=FIRM_B|447=D|452=17|54=1|55=AAPL|38=500|40=2|44=195.50|10=042|";
+        let res = parse(msg);
+        assert_eq!(res.errors.len(), 0);
+        assert_eq!(res.fragments.len(), 1);
+        let meta = res.fragments[0].meta.as_ref().unwrap();
+        assert_eq!(meta.format, "fix");
+        assert_eq!(meta.fix_version.as_deref(), Some("FIX.4.4"));
+        assert_eq!(meta.fix_msg_type.as_deref(), Some("D"));
+        assert_eq!(meta.fix_msg_name.as_deref(), Some("NewOrderSingle"));
+
+        let v: serde_json::Value = serde_json::from_str(&res.fragments[0].json).unwrap();
+        assert_eq!(v["BeginString"], "FIX.4.4");
+        assert_eq!(v["MsgType"], "D (NEW_ORDER_SINGLE)");
+        assert_eq!(v["Side"], "1 (BUY)");
+        assert_eq!(v["Symbol"], "AAPL");
+        assert_eq!(v["NoPartyIDs"].as_array().unwrap().len(), 2);
+        assert_eq!(v["NoPartyIDs"][0]["PartyID"], "FIRM_A");
+        assert_eq!(v["NoPartyIDs"][0]["NoPartySubIDs"][0]["PartySubID"], "TRADER1");
+        assert_eq!(v["NoPartyIDs"][0]["NoPartySubIDs"][0]["PartySubIDType"], "2 (PERSON)");
+        assert_eq!(v["NoPartyIDs"][1]["PartyID"], "FIRM_B");
+        assert_eq!(v["NoPartyIDs"][1]["PartyRole"], "17 (CONTRA_FIRM)");
+        assert_eq!(v["CheckSum"], "042");
+    }
+
+    #[test]
+    fn test_fixt_11_soh_and_unknown_plus_custom_fields() {
+        let msg = "8=FIXT.1.1\x019=120\x0135=D\x011128=9\x0149=CL\x0156=EX\x0134=1\x0152=20261129-12:00:00\x0111=ORD1\x0155=MSFT\x0154=2\x019001=ALGO\x0110=007\x01";
+        let res = parse(msg);
+        assert_eq!(res.errors.len(), 0);
+        assert_eq!(res.fragments.len(), 1);
+        let meta = res.fragments[0].meta.as_ref().unwrap();
+        assert_eq!(meta.fix_version.as_deref(), Some("FIXT.1.1"));
+        assert_eq!(meta.fix_app_version.as_deref(), Some("FIX.5.0SP2"));
+        assert_eq!(meta.unknown_fix_tags.len(), 1);
+        assert_eq!(meta.unknown_fix_tags[0].tag, 9001);
+        assert_eq!(meta.unknown_fix_tags[0].sample_value, "ALGO");
+
+        let v: serde_json::Value = serde_json::from_str(&res.fragments[0].json).unwrap();
+        assert_eq!(v["Unknown (9001)"], "ALGO");
+
+        // Now define custom field 9001 and re-parse
+        let mut reg = fix_dict::FixDictionaryRegistry::with_builtins();
+        let mut enums = std::collections::HashMap::new();
+        enums.insert("ALGO".to_string(), "ALGORITHMIC".to_string());
+        reg.set_custom_fields(vec![fix_dict::CustomFixField {
+            tag: 9001,
+            name: "ExecStrategy".to_string(),
+            field_type: "STRING".to_string(),
+            values: enums,
+            target_dictionary: "FIX.5.0SP2".to_string(),
+            group_member_tags: vec![],
+        }]);
+
+        let res2 = parse_with_options(msg, &types::ParseOptions::default(), &reg);
+        assert_eq!(res2.fragments[0].meta.as_ref().unwrap().unknown_fix_tags.len(), 0);
+        let v2: serde_json::Value = serde_json::from_str(&res2.fragments[0].json).unwrap();
+        assert_eq!(v2["ExecStrategy"], "ALGO (ALGORITHMIC)");
+
+        // Verify QuickFIX XML export + reload preserves custom field
+        let exported_xml = reg.export_dictionary_xml("FIX.5.0SP2").unwrap();
+        let reloaded = fix_dict::FixDictionary::from_quickfix_xml(&exported_xml).unwrap();
+        assert_eq!(reloaded.fields_by_tag.get(&9001).unwrap().name, "ExecStrategy");
+        assert_eq!(
+            reloaded.fields_by_tag.get(&9001).unwrap().values.get("ALGO").map(|s| s.as_str()),
+            Some("ALGORITHMIC")
+        );
+    }
+
+    #[test]
+    fn test_fix_custom_repeating_group_and_escaped_soh() {
+        let msg = r"8=FIX.T.1.1\u000135=D\u00019100=2\u00019101=K1\u00019102=V1\u00019101=K2\u00019102=V2\u000155=NVDA\u000110=111";
+        let mut reg = fix_dict::FixDictionaryRegistry::with_builtins();
+        reg.set_custom_fields(vec![
+            fix_dict::CustomFixField {
+                tag: 9100,
+                name: "NoCustomTags".to_string(),
+                field_type: "NUMINGROUP".to_string(),
+                values: Default::default(),
+                target_dictionary: "*".to_string(),
+                group_member_tags: vec![9101, 9102],
+            },
+            fix_dict::CustomFixField {
+                tag: 9101,
+                name: "CustomKey".to_string(),
+                field_type: "STRING".to_string(),
+                values: Default::default(),
+                target_dictionary: "*".to_string(),
+                group_member_tags: vec![],
+            },
+            fix_dict::CustomFixField {
+                tag: 9102,
+                name: "CustomVal".to_string(),
+                field_type: "STRING".to_string(),
+                values: Default::default(),
+                target_dictionary: "*".to_string(),
+                group_member_tags: vec![],
+            },
+        ]);
+
+        let res = parse_with_options(msg, &types::ParseOptions::default(), &reg);
+        assert_eq!(res.errors.len(), 0);
+        let v: serde_json::Value = serde_json::from_str(&res.fragments[0].json).unwrap();
+        assert_eq!(v["BeginString"], "FIX.T.1.1");
+        assert_eq!(v["Symbol"], "NVDA");
+        assert_eq!(v["NoCustomTags"].as_array().unwrap().len(), 2);
+        assert_eq!(v["NoCustomTags"][0]["CustomKey"], "K1");
+        assert_eq!(v["NoCustomTags"][0]["CustomVal"], "V1");
+        assert_eq!(v["NoCustomTags"][1]["CustomKey"], "K2");
+        assert_eq!(v["NoCustomTags"][1]["CustomVal"], "V2");
     }
 }

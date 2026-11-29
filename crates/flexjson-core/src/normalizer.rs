@@ -40,7 +40,9 @@ pub fn normalize(node: &ParseNode) -> String {
         ParseNode::String {
             value, quote_style, ..
         } => {
-            if *quote_style == QuoteStyle::None {
+            if *quote_style == QuoteStyle::Literal {
+                serde_json::to_string(value).unwrap()
+            } else if *quote_style == QuoteStyle::None {
                 normalize_unquoted(value)
             } else {
                 if has_invalid_escapes(value) {
