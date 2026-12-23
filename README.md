@@ -1,4 +1,4 @@
-# FlexJSON Parser v2.1.0
+# FlexJSON Parser v2.1.1
 
 FlexJSON is a fault-tolerant, multi-extraction parser capable of ingesting **JSON-ish text**, **XML documents**, and **FIX protocol messages** and converting them into standard-compliant JSON for high-performance rendering in a virtualized tree viewer.
 

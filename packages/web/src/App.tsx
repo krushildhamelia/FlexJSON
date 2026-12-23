@@ -244,7 +244,7 @@ function App() {
         <div className="flex items-center gap-4 uppercase tracking-tighter">
           <span>UTF-8</span>
           <span className="text-primary-600 dark:text-primary-400 font-bold">
-            V2.1.0
+            V2.1.1
           </span>
         </div>
       </footer>
