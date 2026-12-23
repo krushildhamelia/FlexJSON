@@ -1,0 +1,285 @@
+name: Build Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git tag, branch, or commit SHA to build (defaults to selected branch)"
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: "Target platforms to build"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+      release_tag:
+        description: "Existing GitHub Release tag to attach binaries to (leave empty for workflow artifacts only)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git tag, branch, or commit SHA to build"
+        required: true
+        type: string
+      platforms:
+        description: "Target platforms to build (all, windows, macos, linux)"
+        required: false
+        type: string
+        default: all
+      release_tag:
+        description: "Existing GitHub Release tag to attach binaries to"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ inputs.release_tag || inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Select build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Compute target platform matrix
+        id: set-matrix
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          node -e '
+            const all = [
+              {
+                platform: "windows",
+                label: "Windows (x64)",
+                os: "windows-latest",
+                target: "",
+                rust_targets: "wasm32-unknown-unknown",
+                artifact_name: "flexjson-windows-x64",
+              },
+              {
+                platform: "macos",
+                label: "macOS (Universal)",
+                os: "macos-latest",
+                target: "universal-apple-darwin",
+                rust_targets: "wasm32-unknown-unknown,aarch64-apple-darwin,x86_64-apple-darwin",
+                artifact_name: "flexjson-macos-universal",
+              },
+              {
+                platform: "linux",
+                label: "Linux (x64)",
+                os: "ubuntu-22.04",
+                target: "",
+                rust_targets: "wasm32-unknown-unknown",
+                artifact_name: "flexjson-linux-x64",
+              },
+            ];
+            const requested = (process.env.PLATFORMS || "all").trim();
+            const valid = new Set(["all", "windows", "macos", "linux"]);
+            if (!valid.has(requested)) {
+              console.error(`Invalid platforms input: "${requested}". Expected one of: all, windows, macos, linux.`);
+              process.exit(1);
+            }
+            const include = requested === "all" ? all : all.filter((entry) => entry.platform === requested);
+            const fs = require("node:fs");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include })}\n`);
+            console.log("Selected matrix:", JSON.stringify({ include }, null, 2));
+          '
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            build-essential \
+            curl \
+            wget \
+            file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: tauri-release-${{ matrix.platform }}
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Build WASM core
+        working-directory: packages/core-wasm
+        run: wasm-pack build --target bundler
+
+      - name: Install JavaScript dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Tauri desktop bundles
+        env:
+          TAURI_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$TAURI_TARGET" ]; then
+            node scripts/run-tauri.mjs build --target "$TAURI_TARGET"
+          else
+            node scripts/run-tauri.mjs build
+          fi
+
+      - name: Collect release assets
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p release-assets
+
+          case "$PLATFORM" in
+            windows)
+              files=(
+                target/release/bundle/msi/*.msi
+                target/release/bundle/nsis/*.exe
+              )
+              ;;
+            macos)
+              files=(
+                target/universal-apple-darwin/release/bundle/dmg/*.dmg
+              )
+              ;;
+            linux)
+              files=(
+                target/release/bundle/appimage/*.AppImage
+                target/release/bundle/deb/*.deb
+                target/release/bundle/rpm/*.rpm
+              )
+              ;;
+            *)
+              echo "Unsupported platform: $PLATFORM" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release bundles were found for platform: $PLATFORM" >&2
+            find target -maxdepth 5 -path '*/bundle/*' 2>/dev/null || true
+            exit 1
+          fi
+
+          cp "${files[@]}" release-assets/
+          ls -lh release-assets/
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  upload-release:
+    name: Attach binaries to GitHub Release
+    needs: build
+    if: ${{ inputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: all-assets
+          pattern: flexjson-*
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums and upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          cd all-assets
+          ls -lh
+          sha256sum * > /tmp/SHA256SUMS.txt
+          mv /tmp/SHA256SUMS.txt ./SHA256SUMS.txt
+
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$RELEASE_TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
+
+          {
+            echo "### Uploaded binaries to \`${RELEASE_TAG}\`"
+            echo ""
+            echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+            echo ""
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            while read -r hash file; do
+              echo "| \`${file}\` | \`${hash}\` |"
+            done < SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  artifact-summary:
+    name: Summarize artifact-only build
+    needs: build
+    if: ${{ inputs.release_tag == '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write summary
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+          BUILD_REF: ${{ inputs.ref || github.ref_name }}
+        run: |
+          {
+            echo "### Artifact-only build completed"
+            echo ""
+            echo "- Ref: \`${BUILD_REF}\`"
+            echo "- Platforms: \`${PLATFORMS}\`"
+            echo "- No GitHub Release tag was provided, so binaries were uploaded as workflow artifacts only (retained for 14 days)."
+          } >> "$GITHUB_STEP_SUMMARY"

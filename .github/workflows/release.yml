@@ -1,0 +1,186 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type"
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_tag:
+        description: "Custom semver version/tag (required when bump is 'custom', e.g. 2.2.0-beta.1 or v3.0.0)"
+        required: false
+        type: string
+        default: ""
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease (auto-enabled for semver prerelease suffixes like -beta.1)"
+        required: false
+        type: boolean
+        default: false
+      build_binaries:
+        description: "Build and attach platform binaries immediately after creating the release"
+        required: false
+        type: boolean
+        default: false
+      platforms:
+        description: "Platforms to build (only used when build_binaries is checked)"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Bump version, tag, and create release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Validate inputs
+        env:
+          BUMP_MODE: ${{ inputs.bump }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+        run: |
+          set -euo pipefail
+          if [ "$BUMP_MODE" = "custom" ] && [ -z "$(echo "$CUSTOM_TAG" | xargs)" ]; then
+            echo "custom_tag is required when bump is set to 'custom'." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Determine current version and bump files
+        id: bump
+        env:
+          BUMP_MODE: ${{ inputs.bump }}
+          CUSTOM_TAG: ${{ inputs.custom_tag }}
+        run: |
+          set -euo pipefail
+          latest_tag="$(git -c versionsort.suffix=- tag --list 'v*' --sort=-version:refname | head -n 1 || true)"
+          if [ -n "$latest_tag" ]; then
+            echo "Using latest git tag as baseline: $latest_tag"
+            node scripts/bump-version.mjs \
+              --mode "$BUMP_MODE" \
+              --custom "$CUSTOM_TAG" \
+              --current "$latest_tag" \
+              --github-output
+          else
+            echo "No v* git tags found; using tauri.conf.json version as baseline."
+            node scripts/bump-version.mjs \
+              --mode "$BUMP_MODE" \
+              --custom "$CUSTOM_TAG" \
+              --github-output
+          fi
+
+      - name: Ensure tag does not already exist
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            echo "Tag ${RELEASE_TAG} already exists. Choose a different version." >&2
+            exit 1
+          fi
+
+      - name: Commit version bump, tag, and push
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+          CHANGED: ${{ steps.bump.outputs.changed }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$CHANGED" = "true" ]; then
+            git add \
+              crates/flexjson-core/Cargo.toml \
+              packages/core-wasm/Cargo.toml \
+              packages/desktop/src-tauri/Cargo.toml \
+              packages/desktop/src-tauri/tauri.conf.json \
+              packages/web/package.json \
+              packages/web/src/App.tsx \
+              README.md
+            git commit -m "chore(release): ${RELEASE_TAG}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          else
+            echo "Version files are already at ${RELEASE_TAG}; skipping version-bump commit."
+          fi
+
+          git tag -a "$RELEASE_TAG" -m "Release ${RELEASE_TAG}"
+          git push origin "$RELEASE_TAG"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.bump.outputs.tag }}
+          name: FlexJSON ${{ steps.bump.outputs.tag }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease || steps.bump.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+
+      - name: Write release summary
+        env:
+          CURRENT_VER: ${{ steps.bump.outputs.current }}
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+          BUILD_BINARIES: ${{ inputs.build_binaries }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          {
+            echo "### Released \`${RELEASE_TAG}\` (from \`${CURRENT_VER}\`)"
+            echo ""
+            echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+            echo ""
+            if [ "$BUILD_BINARIES" = "true" ]; then
+              echo "Binary build triggered for platforms: \`${PLATFORMS}\`."
+            else
+              echo "Binary build was **not** triggered to save GitHub Actions minutes."
+              echo ""
+              echo "To build and attach binaries later, run **Actions → Build Binaries → Run workflow** with:"
+              echo "- \`ref\`: \`${RELEASE_TAG}\`"
+              echo "- \`release_tag\`: \`${RELEASE_TAG}\`"
+              echo "- \`platforms\`: \`all\` (or a single platform)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build & attach binaries
+    needs: release
+    if: ${{ inputs.build_binaries }}
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: write
+    with:
+      ref: ${{ needs.release.outputs.tag }}
+      release_tag: ${{ needs.release.outputs.tag }}
+      platforms: ${{ inputs.platforms }}

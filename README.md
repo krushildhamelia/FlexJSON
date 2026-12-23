@@ -118,6 +118,29 @@ pnpm desktop:build
 | **macOS** | `.dmg` (Disk Image), `.app` bundle |
 | **Linux** | `.deb`, `.AppImage`, `.rpm` |
 
+### Automated Releases (GitHub Actions)
+
+Both workflows are **manual-only** (`workflow_dispatch`) so builds never run automatically on pushes or releases:
+
+1. **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)) — Go to **Actions → Release → Run workflow**:
+   - **`bump`**: `patch`, `minor`, `major`, or `custom`
+   - **`custom_tag`**: Required when `bump` is `custom` (e.g. `2.2.0-beta.1` or `v3.0.0`)
+   - **`draft`** / **`prerelease`**: Release visibility flags (semver prerelease suffixes like `-beta.1` auto-enable `prerelease`)
+   - **`build_binaries`**: Defaults to `false` to save Actions minutes; check it to immediately build and attach binaries
+   - **`platforms`**: `all`, `windows`, `macos`, or `linux` (only used when `build_binaries` is checked)
+   - Runs [`scripts/bump-version.mjs`](scripts/bump-version.mjs) to update `Cargo.toml` manifests, `tauri.conf.json`, `packages/web/package.json`, `packages/web/src/App.tsx`, and `README.md`, commits and tags `vX.Y.Z`, and creates the GitHub Release with auto-generated release notes.
+
+2. **Build Binaries** ([`.github/workflows/build.yml`](.github/workflows/build.yml)) — Go to **Actions → Build Binaries → Run workflow**:
+   - **`ref`**: Tag, branch, or commit SHA to build (e.g. `v2.1.1`)
+   - **`platforms`**: `all`, `windows` (`.msi`, `.exe`), `macos` (universal `.dmg`), or `linux` (`.AppImage`, `.deb`, `.rpm`)
+   - **`release_tag`**: Optional existing GitHub Release tag to attach the binaries and `SHA256SUMS.txt` to (leave empty to upload workflow artifacts only for 14 days)
+
+You can preview version bumps locally with:
+
+```bash
+node scripts/bump-version.mjs --mode patch --dry-run
+```
+
 ## ⌨️ Key Bindings (Tree Viewer)
 
 | Action | Binding |
